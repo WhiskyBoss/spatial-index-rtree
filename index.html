@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>空間索引 R 樹 Spatial Index R-Tree</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#07151a;color:#e6f4f1;line-height:1.55}
+header{padding:22px 18px 8px;max-width:1100px;margin:auto}h1{margin:0;font-size:clamp(24px,5vw,40px)}h1 span{color:#2dd4bf;font-size:.55em;display:block;letter-spacing:.08em}
+.sub{color:#9fc6bf;max-width:760px}main{max-width:1100px;margin:auto;padding:12px 18px 28px;display:grid;gap:14px}
+@media(min-width:860px){main{grid-template-columns:320px 1fr}.wide{grid-column:1/-1}}
+.card{background:#0c2229;border:1px solid #1b3f49;border-radius:16px;padding:16px;box-shadow:0 8px 30px rgba(0,0,0,.25)}
+label{display:block;font-size:14px;color:#bfe3dc;margin:12px 0 4px}input[type=range]{width:100%;accent-color:#2dd4bf}
+select,button{width:100%;padding:10px;border-radius:10px;border:1px solid #2a5a66;background:#102f38;color:#e6f4f1;font-size:15px}
+button{background:#0f766e;border-color:#14b8a6;font-weight:700;cursor:pointer;margin-top:10px}button.secondary{background:#123a44}
+button:active{transform:translateY(1px)}canvas{width:100%;height:auto;display:block;background:#081e24;border-radius:12px;border:1px solid #1b3f49;touch-action:manipulation}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}.stat{background:#0a1e25;border:1px solid #1b3f49;border-radius:12px;padding:10px}
+.stat b{display:block;font-size:20px;color:#5eead4}.stat span{font-size:12px;color:#9fc6bf}
+.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:13px;color:#bfe3dc}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px}
+code{background:#0a1e25;padding:1px 6px;border-radius:6px;color:#99f6e4}footer{max-width:1100px;margin:auto;padding:0 18px 30px;color:#7fa8a1;font-size:13px}
+.val{color:#5eead4;font-weight:700}
+</style>
+</head>
+<body>
+<header>
+<h1>空間索引 R 樹<span>SPATIAL INDEX R-TREE</span></h1>
+<p class="sub">把數千個地圖點塞進一棵 R 樹：插入時沿「擴張最小」的節點往下走，節點滿了就分裂（split），每個節點用最小外接矩形（MBR）包住子節點。範圍查詢只走與查詢框相交的分支，K 近鄰用 best-first 分支限界搜尋——再和逐點掃描的暴力法比速度。</p>
+</header>
+<main>
+<section class="card" aria-label="控制面板">
+<label for="count">點數 <span class="val" id="countVal">2000</span></label>
+<input id="count" type="range" min="100" max="5000" step="100" value="2000">
+<label for="dist">點分布</label>
+<select id="dist"><option value="clustered">群聚（城市）</option><option value="uniform">均勻隨機</option><option value="grid">格網＋抖動</option></select>
+<label for="maxEntries">每節點最大條目 M <span class="val" id="maxVal">8</span></label>
+<input id="maxEntries" type="range" min="4" max="16" step="1" value="8">
+<label for="qsize">查詢框邊長 <span class="val" id="qsizeVal">0.24</span></label>
+<input id="qsize" type="range" min="0.05" max="0.6" step="0.01" value="0.24">
+<label for="k">K 近鄰的 K <span class="val" id="kVal">10</span></label>
+<input id="k" type="range" min="1" max="50" step="1" value="10">
+<label><input id="showMbr" type="checkbox" checked style="width:auto"> 顯示各層 MBR</label>
+<button id="rebuildBtn" type="button">重新產生並建樹</button>
+<button id="rangeBtn" type="button" class="secondary">執行範圍查詢</button>
+<button id="knnBtn" type="button" class="secondary">執行 K 近鄰查詢</button>
+<button id="benchBtn" type="button">與暴力法計時比較</button>
+<p style="font-size:13px;color:#9fc6bf">小提示：點按地圖可移動查詢中心。</p>
+</section>
+<section class="card">
+<canvas id="map" width="720" height="560" aria-label="R 樹地圖視覺化"></canvas>
+<div class="legend" style="margin-top:10px">
+<span><i class="dot" style="background:#67e8f9"></i>資料點</span>
+<span><i class="dot" style="background:#fbbf24"></i>查詢命中</span>
+<span><i class="dot" style="background:#f472b6"></i>查詢中心</span>
+<span>矩形框＝各層節點 MBR（越深越亮）</span>
+</div>
+</section>
+<section class="card wide"><div class="grid" id="stats"></div>
+<p id="result" aria-live="polite" style="margin:12px 0 0"></p></section>
+<section class="card wide">
+<h2 style="margin-top:0">原理速記</h2>
+<p><strong>插入：</strong>從根開始，每層挑「加入後 MBR 面積擴張最小」的子節點（同分挑面積小者）；葉節點超過 M 就分裂——挑相距最遠的兩條目當種子，其餘逐一分給擴張較小的那組，分裂一路往上傳播，根分裂時樹高 +1。</p>
+<p><strong>範圍查詢：</strong>只遞迴進入 MBR 與查詢矩形相交的節點，不相交的整棵子樹直接剪掉。</p>
+<p><strong>K 近鄰：</strong>用優先佇列依「點到 MBR 的最小可能距離（mindist）」best-first 展開；已找到 K 個且佇列頭的 mindist 不小於第 K 名距離時即可停止，這保證結果與暴力法完全相同。</p>
+<p>座標為正規化的合成地圖座標（0～1），非真實經緯度。</p>
+</section>
+</main>
+<footer>免責聲明：非營利教育用途，教學示意，合成/示範資料。本頁所有點位皆為程式產生的合成資料，不代表真實地點；計時結果受裝置與瀏覽器影響，僅供教學比較。</footer>
+<script>
+(function(){
+'use strict';
+function mulberry32(seed){var a=seed>>>0;return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function seededPoints(n,seed,dist){
+  var rnd=mulberry32(seed==null?42:seed),pts=[],i;
+  dist=dist||'clustered';
+  if(dist==='grid'){
+    var side=Math.ceil(Math.sqrt(n));
+    for(i=0;i<n;i++){var gx=i%side,gy=Math.floor(i/side);
+      pts.push({id:i,x:(gx+0.5+(rnd()-0.5)*0.7)/side,y:(gy+0.5+(rnd()-0.5)*0.7)/side});}
+  }else if(dist==='uniform'){
+    for(i=0;i<n;i++)pts.push({id:i,x:rnd(),y:rnd()});
+  }else{
+    var centers=[];for(i=0;i<9;i++)centers.push({x:0.12+rnd()*0.76,y:0.12+rnd()*0.76});
+    for(i=0;i<n;i++){var c=centers[Math.floor(rnd()*centers.length)];
+      var gx2=(rnd()+rnd()+rnd()-1.5)/1.5,gy2=(rnd()+rnd()+rnd()-1.5)/1.5;
+      pts.push({id:i,x:Math.min(0.995,Math.max(0.005,c.x+gx2*0.13)),y:Math.min(0.995,Math.max(0.005,c.y+gy2*0.13))});}
+  }
+  return pts;
+}
+function pointMbr(p){return{minX:p.x,minY:p.y,maxX:p.x,maxY:p.y};}
+function mbrArea(m){return Math.max(0,m.maxX-m.minX)*Math.max(0,m.maxY-m.minY);}
+function unionMbr(a,b){if(!a)return{minX:b.minX,minY:b.minY,maxX:b.maxX,maxY:b.maxY};
+  return{minX:Math.min(a.minX,b.minX),minY:Math.min(a.minY,b.minY),maxX:Math.max(a.maxX,b.maxX),maxY:Math.max(a.maxY,b.maxY)};}
+function enlargement(m,add){return mbrArea(unionMbr(m,add))-mbrArea(m);}
+function intersects(a,b){return a.minX<=b.maxX&&a.maxX>=b.minX&&a.minY<=b.maxY&&a.maxY>=b.minY;}
+function mindist(x,y,m){var dx=x<m.minX?m.minX-x:(x>m.maxX?x-m.maxX:0);
+  var dy=y<m.minY?m.minY-y:(y>m.maxY?y-m.maxY:0);return Math.sqrt(dx*dx+dy*dy);}
+function makeNode(leaf){return{leaf:!!leaf,entries:[],mbr:null};}
+function entryMbr(e){return e.mbr;}
+function recalc(node){var m=null;for(var i=0;i<node.entries.length;i++)m=unionMbr(m,entryMbr(node.entries[i]));node.mbr=m;return m;}
+function createTree(maxEntries){return{root:makeNode(true),maxEntries:Math.max(3,maxEntries||8),size:0,height:1,splits:0};}
+function splitNode(tree,node){
+  tree.splits++;
+  var entries=node.entries,i,j,bi=0,bj=1,best=-1;
+  for(i=0;i<entries.length;i++)for(j=i+1;j<entries.length;j++){
+    var a=entryMbr(entries[i]),b=entryMbr(entries[j]);
+    var waste=mbrArea(unionMbr(a,b))-mbrArea(a)-mbrArea(b);
+    if(waste>best){best=waste;bi=i;bj=j;}}
+  var g1=makeNode(node.leaf),g2=makeNode(node.leaf);
+  g1.entries.push(entries[bi]);g2.entries.push(entries[bj]);recalc(g1);recalc(g2);
+  var minFill=Math.max(2,Math.floor(tree.maxEntries*0.4));
+  for(i=0;i<entries.length;i++){
+    if(i===bi||i===bj)continue;
+    var rest=entries.length-i;
+    if(g1.entries.length+rest===minFill){g1.entries.push(entries[i]);recalc(g1);continue;}
+    if(g2.entries.length+rest===minFill){g2.entries.push(entries[i]);recalc(g2);continue;}
+    var e1=enlargement(g1.mbr,entryMbr(entries[i])),e2=enlargement(g2.mbr,entryMbr(entries[i]));
+    var target;
+    if(e1<e2)target=g1;else if(e2<e1)target=g2;
+    else if(mbrArea(g1.mbr)!==mbrArea(g2.mbr))target=mbrArea(g1.mbr)<mbrArea(g2.mbr)?g1:g2;
+    else target=g1.entries.length<=g2.entries.length?g1:g2;
+    target.entries.push(entries[i]);recalc(target);
+  }
+  recalc(g1);recalc(g2);
+  return[g1,g2];
+}
+function insertInto(tree,node,entry){
+  if(node.leaf){node.entries.push(entry);recalc(node);}
+  else{
+    var bestIdx=0,bestEnl=Infinity,bestArea=Infinity;
+    for(var i=0;i<node.entries.length;i++){
+      var child=node.entries[i],enl=enlargement(child.mbr,entry.mbr),ar=mbrArea(child.mbr);
+      if(enl<bestEnl||(enl===bestEnl&&ar<bestArea)){bestEnl=enl;bestArea=ar;bestIdx=i;}}
+    var split=insertInto(tree,node.entries[bestIdx],entry);
+    if(split){node.entries.splice(bestIdx,1,split[0],split[1]);}
+    recalc(node);
+  }
+  if(node.entries.length>tree.maxEntries)return splitNode(tree,node);
+  return null;
+}
+function insert(tree,point){
+  var entry={point:point,mbr:pointMbr(point),leaf:true,entries:null};
+  // 葉條目同時當作「點條目」；內部節點條目即子節點本身（有 entries）
+  var split=insertInto(tree,tree.root,entry);
+  if(split){var nr=makeNode(false);nr.entries=[split[0],split[1]];recalc(nr);tree.root=nr;tree.height++;}
+  tree.size++;
+  return tree;
+}
+function search(tree,rect,stats){
+  var out=[],stack=[tree.root];
+  while(stack.length){
+    var node=stack.pop();if(stats)stats.visited=(stats.visited||0)+1;
+    for(var i=0;i<node.entries.length;i++){
+      var e=node.entries[i];
+      if(!intersects(e.mbr,rect))continue;
+      if(node.leaf)out.push(e.point);else stack.push(e);
+    }
+  }
+  return out;
+}
+function knn(tree,x,y,k,stats){
+  k=Math.max(0,Math.floor(k));if(k===0||tree.size===0)return[];
+  // best-first：佇列元素 {d,node} 或 {d,point}
+  var pq=[{d:mindist(x,y,tree.root.mbr||{minX:x,minY:y,maxX:x,maxY:y}),node:tree.root}];
+  var found=[];
+  function push(item){var lo=0,hi=pq.length;while(lo<hi){var mid=(lo+hi)>>1;if(pq[mid].d<item.d)lo=mid+1;else hi=mid;}pq.splice(lo,0,item);}
+  while(pq.length){
+    if(found.length>=k&&pq[0].d>=found[k-1].dist)break;
+    var cur=pq.shift();
+    if(cur.point){found.push({point:cur.point,dist:cur.d});continue;}
+    if(stats)stats.visited=(stats.visited||0)+1;
+    var node=cur.node;
+    for(var i=0;i<node.entries.length;i++){
+      var e=node.entries[i];
+      if(node.leaf){var dx=e.point.x-x,dy=e.point.y-y;push({d:Math.sqrt(dx*dx+dy*dy),point:e.point});}
+      else push({d:mindist(x,y,e.mbr),node:e});
+    }
+  }
+  found.sort(function(a,b){return a.dist-b.dist;});
+  return found.slice(0,k);
+}
+function bruteForceRange(points,rect){return points.filter(function(p){return p.x>=rect.minX&&p.x<=rect.maxX&&p.y>=rect.minY&&p.y<=rect.maxY;});}
+function bruteForceKnn(points,x,y,k){
+  return points.map(function(p){var dx=p.x-x,dy=p.y-y;return{point:p,dist:Math.sqrt(dx*dx+dy*dy)};})
+    .sort(function(a,b){return a.dist-b.dist;}).slice(0,k);
+}
+function treeStats(tree){
+  var nodes=0,leaves=0,stack=[tree.root],maxDepth=0;
+  (function walk(node,depth){nodes++;if(depth>maxDepth)maxDepth=depth;
+    if(node.leaf){leaves++;return;}
+    node.entries.forEach(function(c){walk(c,depth+1);});})(tree.root,1);
+  return{nodes:nodes,leaves:leaves,height:maxDepth,size:tree.size,splits:tree.splits};
+}
+var state={points:[],tree:null,center:{x:0.5,y:0.5},hits:[],knnHits:[],mode:'range',seed:42,lastBench:null};
+function rebuild(){
+  var count=parseInt(el('count').value,10),dist=el('dist').value,M=parseInt(el('maxEntries').value,10);
+  state.points=seededPoints(count,state.seed,dist);
+  state.tree=createTree(M);
+  state.points.forEach(function(p){insert(state.tree,p);});
+  runQuery();draw();
+}
+function queryRect(){
+  var s=parseFloat(el('qsize').value)/2,c=state.center;
+  return{minX:c.x-s,minY:c.y-s,maxX:c.x+s,maxY:c.y+s};
+}
+function runQuery(){
+  if(!state.tree)return;
+  var k=parseInt(el('k').value,10),stats={visited:0};
+  if(state.mode==='knn'){
+    var res=knn(state.tree,state.center.x,state.center.y,k,stats);
+    state.knnHits=res;state.hits=res.map(function(r){return r.point;});
+    setResult('K 近鄰（K='+k+'）：造訪 '+stats.visited+' 個節點，最近距離 '+(res.length?res[0].dist.toFixed(4):'—')+'，第 '+res.length+' 名距離 '+(res.length?res[res.length-1].dist.toFixed(4):'—')+'。');
+  }else{
+    var rect=queryRect();
+    state.hits=search(state.tree,rect,stats);state.knnHits=[];
+    var brute=bruteForceRange(state.points,rect);
+    setResult('範圍查詢：命中 '+state.hits.length+' 點（暴力法 '+brute.length+' 點，結果一致：'+(state.hits.length===brute.length?'是':'否')+'），造訪 '+stats.visited+' / '+treeStats(state.tree).nodes+' 個節點。');
+  }
+  renderStats(stats.visited);
+}
+function bench(){
+  if(!state.tree)return;
+  var rect=queryRect(),k=parseInt(el('k').value,10),reps=200,i,t0;
+  var now=(typeof performance!=='undefined'&&performance.now)?function(){return performance.now();}:function(){return Date.now();};
+  t0=now();for(i=0;i<reps;i++)search(state.tree,rect);var tRange=now()-t0;
+  t0=now();for(i=0;i<reps;i++)bruteForceRange(state.points,rect);var tBruteRange=now()-t0;
+  t0=now();for(i=0;i<reps;i++)knn(state.tree,state.center.x,state.center.y,k);var tKnn=now()-t0;
+  t0=now();for(i=0;i<reps;i++)bruteForceKnn(state.points,state.center.x,state.center.y,k);var tBruteKnn=now()-t0;
+  state.lastBench={reps:reps,tRange:tRange,tBruteRange:tBruteRange,tKnn:tKnn,tBruteKnn:tBruteKnn};
+  setResult('計時（各跑 '+reps+' 次）：範圍查詢 R 樹 '+tRange.toFixed(1)+' ms vs 暴力法 '+tBruteRange.toFixed(1)+' ms（'+(tRange>0?(tBruteRange/tRange).toFixed(1):'—')+'×）；KNN R 樹 '+tKnn.toFixed(1)+' ms vs 暴力法 '+tBruteKnn.toFixed(1)+' ms（'+(tKnn>0?(tBruteKnn/tKnn).toFixed(1):'—')+'×）。查詢框越大、K 越大，優勢越小。');
+  draw();
+}
+function el(id){return document.getElementById(id);}
+function setResult(t){var r=el('result');if(r)r.textContent=t;}
+function renderStats(visited){
+  var s=treeStats(state.tree);
+  var items=[[s.size,'資料點'],[s.height,'樹高'],[s.nodes,'節點總數'],[s.leaves,'葉節點'],[s.splits,'分裂次數'],[visited==null?'—':visited,'本次造訪節點'],[state.hits.length,'命中點數']];
+  el('stats').innerHTML=items.map(function(it){return '<div class="stat"><b>'+it[0]+'</b><span>'+it[1]+'</span></div>';}).join('');
+}
+function ctxOf(c){try{return c&&c.getContext?c.getContext('2d'):null;}catch(e){return null;}}
+function draw(){
+  var canvas=el('map'),ctx=ctxOf(canvas);if(!ctx||!state.tree)return;
+  var W=canvas.width,H=canvas.height,pad=18;
+  function X(x){return pad+x*(W-2*pad);}function Y(y){return H-pad-y*(H-2*pad);}
+  ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle='rgba(94,234,212,.12)';ctx.lineWidth=1;
+  for(var g=0;g<=10;g++){ctx.beginPath();ctx.moveTo(X(g/10),Y(0));ctx.lineTo(X(g/10),Y(1));ctx.stroke();
+    ctx.beginPath();ctx.moveTo(X(0),Y(g/10));ctx.lineTo(X(1),Y(g/10));ctx.stroke();}
+  if(el('showMbr').checked){
+    var colors=['rgba(45,212,191,.55)','rgba(56,189,248,.45)','rgba(167,139,250,.5)','rgba(251,191,36,.55)','rgba(244,114,182,.6)'];
+    (function walk(node,depth){
+      if(node.mbr){ctx.strokeStyle=colors[Math.min(depth,colors.length-1)];ctx.lineWidth=depth===0?2:1;
+        ctx.strokeRect(X(node.mbr.minX),Y(node.mbr.maxY),X(node.mbr.maxX)-X(node.mbr.minX),Y(node.mbr.minY)-Y(node.mbr.maxY));}
+      if(!node.leaf)node.entries.forEach(function(c){walk(c,depth+1);});
+    })(state.tree.root,0);
+  }
+  ctx.fillStyle='rgba(103,232,249,.75)';
+  state.points.forEach(function(p){ctx.fillRect(X(p.x)-1.2,Y(p.y)-1.2,2.4,2.4);});
+  if(state.mode==='range'){var r=queryRect();ctx.strokeStyle='#fbbf24';ctx.lineWidth=2;
+    ctx.strokeRect(X(r.minX),Y(r.maxY),X(r.maxX)-X(r.minX),Y(r.minY)-Y(r.maxY));}
+  ctx.fillStyle='#fbbf24';
+  state.hits.forEach(function(p){ctx.beginPath();ctx.arc(X(p.x),Y(p.y),3.4,0,Math.PI*2);ctx.fill();});
+  if(state.mode==='knn'){ctx.strokeStyle='rgba(251,191,36,.6)';ctx.lineWidth=1;
+    state.hits.forEach(function(p){ctx.beginPath();ctx.moveTo(X(state.center.x),Y(state.center.y));ctx.lineTo(X(p.x),Y(p.y));ctx.stroke();});}
+  ctx.fillStyle='#f472b6';ctx.beginPath();ctx.arc(X(state.center.x),Y(state.center.y),5,0,Math.PI*2);ctx.fill();
+  ctx.strokeStyle='#fff';ctx.stroke();
+}
+function bind(){
+  [['count','countVal'],['maxEntries','maxVal'],['qsize','qsizeVal'],['k','kVal']].forEach(function(pair){
+    el(pair[0]).addEventListener('input',function(){el(pair[1]).textContent=el(pair[0]).value;
+      if(pair[0]==='qsize'||pair[0]==='k'){runQuery();draw();}});
+  });
+  el('rebuildBtn').addEventListener('click',function(){state.seed=(state.seed*1103515245+12345)%2147483648;rebuild();});
+  el('dist').addEventListener('change',rebuild);
+  el('rangeBtn').addEventListener('click',function(){state.mode='range';runQuery();draw();});
+  el('knnBtn').addEventListener('click',function(){state.mode='knn';runQuery();draw();});
+  el('benchBtn').addEventListener('click',bench);
+  el('showMbr').addEventListener('change',draw);
+  el('map').addEventListener('click',function(ev){
+    var r=ev.currentTarget.getBoundingClientRect();if(!r.width)return;
+    var pad=18/W2();function W2(){return 720;}
+    var fx=(ev.clientX-r.left)/r.width,fy=(ev.clientY-r.top)/r.height;
+    state.center.x=Math.min(1,Math.max(0,(fx-pad)/(1-2*pad)));
+    state.center.y=Math.min(1,Math.max(0,1-(fy-18/560)/(1-2*(18/560))));
+    runQuery();draw();
+  });
+}
+window.__app={createTree:createTree,createRTree:createTree,insert:insert,search:search,rangeSearch:search,
+  knn:knn,nearestNeighbor:knn,bruteForceRange:bruteForceRange,bruteForceKnn:bruteForceKnn,
+  mbrArea:mbrArea,unionMbr:unionMbr,enlargement:enlargement,intersects:intersects,mindist:mindist,
+  seededPoints:seededPoints,treeStats:treeStats,state:state,rebuild:rebuild,runQuery:runQuery,bench:bench,draw:draw};
+if(document.getElementById('map')){bind();rebuild();}
+})();
+</script>
+</body>
+</html>
